@@ -1,5 +1,5 @@
 /* 本将棋 PWA サービスワーカー（オフライン対応） */
-const CACHE = 'shogi-v4';
+const CACHE = 'shogi-v8';   // 本体を更新したら番号を上げる（端末のキャッシュを入れ替えるため）
 const ASSETS = [
   './',
   './index.html',
@@ -25,8 +25,10 @@ self.addEventListener('fetch', e => {
   e.respondWith(
     caches.match(e.request).then(cached =>
       cached || fetch(e.request).then(resp => {
-        const copy = resp.clone();
-        caches.open(CACHE).then(c => c.put(e.request, copy)).catch(()=>{});
+        if (resp.ok) {   // エラー応答はキャッシュしない
+          const copy = resp.clone();
+          caches.open(CACHE).then(c => c.put(e.request, copy)).catch(()=>{});
+        }
         return resp;
       }).catch(() => caches.match('./index.html'))
     )

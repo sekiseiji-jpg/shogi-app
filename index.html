@@ -223,6 +223,7 @@
       </label>
       <button id="newBtn">新規対局</button>
       <button id="undoBtn">待った</button>
+      <button id="resignBtn" class="hidden">投了</button>
       <button id="adviceBtn" class="hidden">指導</button>
       <button id="declareBtn" class="hidden">入玉宣言</button>
       <button id="settingsToggle">⚙ 設定</button>
@@ -382,6 +383,9 @@ const KANJI = {
 const KING_LABEL = {0:'王',1:'玉'};
 const VALUE = { P:1, L:4, N:4, S:6, G:6, B:9, R:11, K:1000, Pp:7, Lp:6, Np:6, Sp:6, Bp:12, Rp:14 };
 const MATE = 1000000;
+// 探索は疑似合法手で読むため、詰みは「玉を取られる」＝玉の価値（K×100=±100000）の変動として現れる。
+// その半分を超えたら「詰み筋」とみなす（MATE 近辺の値は探索中にはほぼ出ない）
+const MATE_SCORE = VALUE.K*100/2;
 function pieceValue(pc){
   if(pc.t==='K') return VALUE.K;
   if(pc.p){
@@ -423,7 +427,12 @@ const G = {
   history:[], last:null, over:false, busy:false,
   mode:'play', kifu:[], kifuMoves:[], lastKifuSq:null,
   tsumeIndex:0, tsumeMoves:0, handicap:'none', clock:null, posLog:[],
+  gen:0,          // 予約処理の世代。待った・新規対局などで進めると、それ以前に予約したCPUの手番等は実行されない
+  resigned:null,  // 投了した側（0/1）。未投了は null
 };
+// 遅延実行（CPUの手番・受方の応手・定跡の自動応手など）。予約後に世代が変わっていたら何もしない
+function later(fn, ms){ const g=G.gen; return setTimeout(()=>{ if(g===G.gen) fn(); }, ms); }
+function cancelPending(){ G.gen++; }
 
 function cloneState(){
   return {
@@ -432,6 +441,8 @@ function cloneState(){
     turn: G.turn, last: G.last?{...G.last}:null,
     kifuLen: G.kifu.length, lastKifuSq: G.lastKifuSq?[...G.lastKifuSq]:null,
     tsumeMoves: G.tsumeMoves,
+    // 時計も残す（待ったで局面だけ戻すと、時間切れ負けの直後に待っても即また時間切れになる）
+    clock: (G.clock&&G.clock.enabled)? { mainMs:[...G.clock.mainMs], byoRemain:[...G.clock.byoRemain] } : null,
   };
 }
 function restoreState(s){
@@ -441,6 +452,9 @@ function restoreState(s){
   G.kifu.length = s.kifuLen; G.kifuMoves.length = s.kifuLen;
   G.lastKifuSq = s.lastKifuSq?[...s.lastKifuSq]:null;
   G.tsumeMoves = s.tsumeMoves;
+  if(s.clock && G.clock && G.clock.enabled){
+    G.clock.mainMs=[...s.clock.mainMs]; G.clock.byoRemain=[...s.clock.byoRemain]; G.clock.lastTs=null;
+  }
 }
 function quickClone(state){
   return {
@@ -606,6 +620,7 @@ function positionalBonus(pc, r, c){
   return b;
 }
 const G_HANDTYPES = {P:1,L:1,N:1,S:1,G:1,B:1,R:1};
+const HAND_KEY_ORDER=['R','B','G','S','N','L','P'];   // 局面キー（posKeyOf）の持ち駒の並び
 function evaluate(state){
   const b=state.board; let score=0; const kp=[null,null];
   for(let r=0;r<9;r++)for(let c=0;c<9;c++){
@@ -768,7 +783,7 @@ function chooseCpuMove(){
     }
     if(!timedOut && localMove) bestMove=localMove;
     if(timedOut) break;
-    if(localBest>MATE-1000){ bestMove=localMove; break; }
+    if(localBest>MATE_SCORE){ bestMove=localMove; break; }   // 詰み筋が見つかったらそれ以上読まない
   }
   return bestMove;
 }
@@ -822,7 +837,7 @@ const JOSEKI = [
   { name:'中飛車', side:0, desc:'飛車を中央（5筋）へ。攻めの幅が広く初心者にも人気です。',
     moves:[ {f:[7,7,7,6],n:'角道を開ける。'},{f:[3,3,3,4],n:''},{f:[5,7,5,6],n:'5筋の歩を伸ばし準備。'},{f:[8,3,8,4],n:''},{f:[2,8,5,8],n:'飛車を中央5筋へ＝「中飛車」。'},{f:[5,3,5,4],n:'後手も中央で受ける。'},{f:[5,9,4,8],n:'玉を囲いへ寄せる。'},{f:[5,1,5,2],n:''} ] },
   { name:'棒銀（居飛車）', side:0, desc:'銀を2筋へ繰り出し飛車と協力、一点突破を狙う攻めの戦法。',
-    moves:[ {f:[7,7,7,6],n:'角道を開ける。'},{f:[8,3,8,4],n:''},{f:[2,7,2,6],n:'飛車先の歩を伸ばす。'},{f:[8,4,8,5],n:''},{f:[7,9,7,8],n:'金で角頭を守る。'},{f:[3,3,3,4],n:''},{f:[2,6,2,5],n:'さらに飛車先を伸ばす。'},{f:[2,2,3,3],n:'後手は角で受ける。'},{f:[3,9,3,8],n:'銀を上がり棒銀へ。'},{f:[7,1,7,2],n:''} ] },
+    moves:[ {f:[7,7,7,6],n:'角道を開ける。'},{f:[8,3,8,4],n:''},{f:[2,7,2,6],n:'飛車先の歩を伸ばす。'},{f:[8,4,8,5],n:''},{f:[7,9,7,8],n:'銀を上がって角頭を守る。'},{f:[3,3,3,4],n:''},{f:[2,6,2,5],n:'さらに飛車先を伸ばす。'},{f:[2,2,3,3],n:'後手は角で受ける。'},{f:[3,9,3,8],n:'銀を上がり棒銀へ。'},{f:[7,1,7,2],n:''} ] },
   { name:'矢倉（相居飛車）', side:0, desc:'金銀でがっちり組む堅い囲い。相居飛車の王道です。',
     moves:[ {f:[7,7,7,6],n:'角道を開ける。'},{f:[3,3,3,4],n:''},{f:[6,7,6,6],n:'角道を止め矢倉の含み。'},{f:[8,3,8,4],n:''},{f:[6,9,7,8],n:'金を7八へ。矢倉の骨組み。'},{f:[7,1,6,2],n:''},{f:[5,7,5,6],n:'5筋も突き駒組みを進める。'},{f:[5,1,4,2],n:''} ] },
   { name:'三間飛車', side:0, desc:'飛車を7筋（三間目）に振る振り飛車。石田流にも発展する軽快な形。',
@@ -834,9 +849,9 @@ const JOSEKI = [
   { name:'相掛かり', side:0, desc:'角道を開けず、お互い飛車先を突き合う激しい戦型。',
     moves:[ {f:[2,7,2,6],n:'飛車先を伸ばす。'},{f:[8,3,8,4],n:''},{f:[2,6,2,5],n:'さらに伸ばす。'},{f:[8,4,8,5],n:''},{f:[6,9,7,8],n:'金で飛車を支える。'},{f:[4,1,3,2],n:''},{f:[2,5,2,4],n:'飛車先の歩をぶつける。'},{f:[2,3,2,4],n:'（同歩）'},{f:[2,8,2,4],n:'同飛＝飛車先の歩交換。'},{f:[8,5,8,6],n:'後手も飛車先交換を狙う。'} ] },
   { name:'美濃囲い', side:0, desc:'振り飛車の定番の囲い。玉を右に寄せ金銀で堅く囲う「本美濃」。',
-    moves:[ {f:[7,7,7,6],n:'角道を開ける。'},{f:[8,3,8,4],n:''},{f:[2,8,6,8],n:'四間飛車（囲いは玉と反対側に振ってから）。'},{f:[8,4,8,5],n:''},{f:[5,9,4,8],n:'玉を右へ動かす。'},{f:[7,1,6,2],n:''},{f:[4,8,3,8],n:'玉をさらに右へ。'},{f:[6,1,5,2],n:''},{f:[3,8,2,8],n:'玉を2八へ。'},{f:[4,1,3,2],n:''},{f:[3,9,3,8],n:'銀を3八へ。'},{f:[3,3,3,4],n:''},{f:[6,9,5,8],n:'金を5八へ＝本美濃の完成！'} ] },
+    moves:[ {f:[7,7,7,6],n:'角道を開ける。'},{f:[8,3,8,4],n:''},{f:[6,7,6,6],n:'角道を止める。後手が☖3四歩と角道を開けても、☖8八角成と角を取られない。'},{f:[8,4,8,5],n:''},{f:[8,8,7,7],n:'角を上がって8筋（☖8六歩）の攻めに備える。'},{f:[7,1,6,2],n:''},{f:[2,8,6,8],n:'四間飛車（囲いは玉と反対側に振ってから）。'},{f:[3,3,3,4],n:''},{f:[5,9,4,8],n:'玉を右へ動かす。'},{f:[5,1,4,2],n:''},{f:[4,8,3,8],n:'玉をさらに右へ。'},{f:[4,2,3,2],n:''},{f:[3,8,2,8],n:'玉を2八へ。'},{f:[6,1,5,2],n:''},{f:[3,9,3,8],n:'銀を3八へ。'},{f:[5,3,5,4],n:''},{f:[6,9,5,8],n:'金を5八へ＝本美濃の完成！'} ] },
   { name:'穴熊', side:0, desc:'玉を隅に入れ金銀で固める、将棋で最も堅い囲いのひとつ。',
-    moves:[ {f:[7,7,7,6],n:'角道を開ける。'},{f:[8,3,8,4],n:''},{f:[2,8,6,8],n:'四間飛車に振る。'},{f:[8,4,8,5],n:''},{f:[5,9,4,8],n:'玉を右へ。'},{f:[7,1,6,2],n:''},{f:[4,8,3,8],n:''},{f:[6,1,5,2],n:''},{f:[3,8,2,8],n:'玉を2八まで。'},{f:[3,3,3,4],n:''},{f:[1,9,1,8],n:'香を上げ、隅に穴を作る。'},{f:[4,1,3,2],n:''},{f:[2,8,1,9],n:'玉を隅（1九）へ＝穴熊。'},{f:[5,1,4,2],n:''},{f:[3,9,2,8],n:'銀で蓋をする。'},{f:[7,3,7,4],n:''},{f:[4,9,3,8],n:'金も寄せて完成！'} ] },
+    moves:[ {f:[7,7,7,6],n:'角道を開ける。'},{f:[8,3,8,4],n:''},{f:[6,7,6,6],n:'角道を止めて、☖8八角成を防ぐ。'},{f:[8,4,8,5],n:''},{f:[8,8,7,7],n:'角を上がって8筋の攻めに備える。'},{f:[7,1,6,2],n:''},{f:[2,8,6,8],n:'四間飛車に振る。'},{f:[3,3,3,4],n:''},{f:[5,9,4,8],n:'玉を右へ。'},{f:[5,1,4,2],n:''},{f:[4,8,3,8],n:''},{f:[4,2,3,2],n:''},{f:[3,8,2,8],n:'玉を2八まで。'},{f:[6,1,5,2],n:''},{f:[1,9,1,8],n:'香を上げ、隅に穴を作る。'},{f:[7,3,7,4],n:''},{f:[2,8,1,9],n:'玉を隅（1九）へ＝穴熊。'},{f:[5,3,5,4],n:''},{f:[3,9,2,8],n:'銀で蓋をする。'},{f:[1,3,1,4],n:''},{f:[4,9,3,8],n:'金も寄せて完成！'} ] },
 ];
 JOSEKI.forEach(o=>o.mv=o.moves.map(m=>jmv(m.f)));
 
@@ -859,6 +874,7 @@ function josekiRenderInfo(){
     '<div class="jd">'+o.desc+'</div><div class="jc">'+comment+'</div>';
 }
 function josekiGoto(pos){
+  cancelPending(); jsBusy=false;   // 自動応手の予約中に「次へ」や戦法切替をしても二重に進まないよう取り消す
   const o=JOSEKI[jsIndex]; pos=Math.max(0,Math.min(o.mv.length,pos)); jsPos=pos;
   const p=josekiPosition(pos);
   G.board=p.st.board; G.hands=p.st.hands; G.turn=p.st.turn;
@@ -868,7 +884,13 @@ function josekiGoto(pos){
   if(jsPractice){
     if(jsPos>=o.mv.length) setStatus('この定跡は終わりです。お疲れさまでした！');
     else if(jsPos%2===o.side) setStatus('あなたの手番：定跡どおりに指してみましょう');
-    else setStatus('相手の手番（自動で指します）');
+    else {
+      // 相手の手番になったら必ずここで応手を予約する（「◀戻る」や練習の切替で相手手番に入ると、
+      // 以前は予約が無く「相手の手番」の表示のまま進まなくなっていた）
+      setStatus('相手の手番（自動で指します）');
+      jsBusy=true;
+      later(()=>{ jsBusy=false; if(G.mode==='joseki' && jsPractice) josekiGoto(jsPos+1); }, 650);
+    }
   } else setStatus(jsPos>=o.mv.length?'最後まで進みました':'「次へ▶」で一手ずつ進みます');
 }
 function startJoseki(idx){
@@ -897,10 +919,10 @@ function josekiDoMove(mv){
   selected=null; legalForSel=[];
   const match = exp.fr===mv.fr&&exp.fc===mv.fc&&exp.tr===mv.tr&&exp.tc===mv.tc && (!!exp.promote===!!mv.promote);
   if(match){
-    josekiGoto(jsPos+1);
-    if(jsPos<o.mv.length && jsPos%2!==o.side){ jsBusy=true; setStatus('正解！ 相手の手を指します…');
-      setTimeout(()=>{ jsBusy=false; if(G.mode==='joseki') josekiGoto(jsPos+1); }, 650); }
-    else setStatus('正解！');
+    josekiGoto(jsPos+1);   // 相手の手番になった時の応手は josekiGoto が予約する
+    if(jsPos>=o.mv.length) setStatus('正解！ この定跡は終わりです。お疲れさまでした！');
+    else if(jsPos%2===o.side) setStatus('正解！ 次もあなたの手番です');
+    else setStatus('正解！ 相手の手を指します…');
   } else {
     render(); setStatus('定跡と違います。ここは '+josekiNote(jsPos+1)+' が定跡（「次へ▶」でお手本）', 'warn');
   }
@@ -919,12 +941,13 @@ let adviceMarks = [];  // 指導モードの候補手マーカー
 /* ===== 効果音（Web Audioでコード生成／外部ファイル不要） ===== */
 let audioCtx=null, soundOn=true;
 function ensureAudio(){
+  try{ if(audioCtx && audioCtx.state==='closed') audioCtx=null; }catch(e){ audioCtx=null; }   // 壊れていたら作り直す
   if(!audioCtx){ try{ audioCtx=new (window.AudioContext||window.webkitAudioContext)(); }catch(e){ audioCtx=null; } }
   if(audioCtx && audioCtx.state==='suspended'){ try{ audioCtx.resume(); }catch(e){} }
   return audioCtx;
 }
 function playClack(kind){
-  if(!soundOn) return; const ctx=ensureAudio(); if(!ctx) return; const t=ctx.currentTime;
+  if(!soundOn) return; const ctx=ensureAudio(); if(!ctx || ctx.state==='closed') return; const t=ctx.currentTime;
   const dur=0.09, n=Math.floor(ctx.sampleRate*dur);
   const buf=ctx.createBuffer(1,n,ctx.sampleRate); const d=buf.getChannelData(0);
   for(let i=0;i<n;i++){ d[i]=(Math.random()*2-1)*Math.pow(1-i/n,2.2); }   // 減衰ノイズ＝木の駒音
@@ -938,12 +961,18 @@ function playClack(kind){
   osc.connect(og); og.connect(ctx.destination); osc.start(t); osc.stop(t+0.11);
 }
 function playCheck(){
-  if(!soundOn) return; const ctx=ensureAudio(); if(!ctx) return; const t=ctx.currentTime;
+  if(!soundOn) return; const ctx=ensureAudio(); if(!ctx || ctx.state==='closed') return; const t=ctx.currentTime;
   [988,1319].forEach((f,i)=>{ const st=t+0.13+i*0.13; const o=ctx.createOscillator(); o.type='square'; o.frequency.value=f;
     const g=ctx.createGain(); g.gain.setValueAtTime(0.0001,st); g.gain.exponentialRampToValueAtTime(0.18,st+0.012); g.gain.exponentialRampToValueAtTime(0.0001,st+0.12);
     o.connect(g); g.connect(ctx.destination); o.start(st); o.stop(st+0.13); });
 }
-function afterMoveFx(captured){ playClack(captured?'capture':'move'); if(inCheck(G.board,G.turn)) playCheck(); }
+// 音が鳴らないのは構わないが、例外で対局の進行を止めてはいけない。
+// （スマホでは着信・アプリ切替・スリープで AudioContext が壊れることがある。ここで投げると、
+//   この後の時計の精算・描画・CPUの手番の予約まで届かず「指したら固まった」になる）
+function afterMoveFx(captured){
+  try{ playClack(captured?'capture':'move'); if(inCheck(G.board,G.turn)) playCheck(); }
+  catch(e){ console.warn('sound', e); }
+}
 function toggleSound(){ soundOn=!soundOn; const b=document.getElementById('soundBtn'); if(b) b.textContent=soundOn?'🔊':'🔇'; if(soundOn) ensureAudio(); }
 
 /* ===== 対局時計 ===== */
@@ -974,23 +1003,34 @@ function renderClocks(){
     el.classList.toggle('low', isLowClock(side));
   });
 }
-function timeUpLose(side){ if(G.over) return; endGame(side===G.human?'あなたの負け（時間切れ）':'あなたの勝ち（相手の時間切れ）', side===G.human?'loss':'win'); }
-function clockTick(){
-  const c=G.clock;
-  const paused = !c || !c.enabled || G.over || reviewIndex!==null || G.mode==='tsume' || G.mode==='joseki' || document.querySelector('.overlay.on');
-  if(paused){ if(c) c.lastTs=null; return; }
-  const now=performance.now();
-  if(c.lastTs===null){ c.lastTs=now; return; }
-  const dt=now-c.lastTs; c.lastTs=now;
-  const side=G.turn;
+function timeUpLose(side){ if(G.over) return; cancelPending(); G.busy=false; endGame(side===G.human?'あなたの負け（時間切れ）':'あなたの勝ち（相手の時間切れ）', side===G.human?'loss':'win'); }
+// 前回の計測時刻から今までの経過を side の持ち時間から引く。時間切れなら true。
+// 200ms ごとの clockTick に加え、着手の直前にも呼ぶ（CPU の探索は同期処理で、その間 clockTick が動かないため）
+function clockCharge(side){
+  const c=G.clock; if(!c||!c.enabled||c.lastTs===null) return false;
+  const now=performance.now(), dt=now-c.lastTs; c.lastTs=now;
   if(c.mainMs[side]>0){
     c.mainMs[side]-=dt;
     if(c.mainMs[side]<=0){ c.mainMs[side]=0;
-      if(c.byoSec>0){ c.byoRemain[side]=c.byoSec; } else { renderClocks(); return timeUpLose(side); } }
-  } else if(c.byoSec>0){
+      if(c.byoSec>0) c.byoRemain[side]=c.byoSec; else return true; }
+    return false;
+  }
+  if(c.byoSec>0){
     c.byoRemain[side]-=dt/1000;
-    if(c.byoRemain[side]<=0){ c.byoRemain[side]=0; renderClocks(); return timeUpLose(side); }
-  } else { return timeUpLose(side); }
+    if(c.byoRemain[side]<=0){ c.byoRemain[side]=0; return true; }
+    return false;
+  }
+  return true;
+}
+function clockTick(){
+  const c=G.clock;
+  // 棋譜ダイアログ（コピー・貼り付け）の間は止めるが、成り/不成の選択は考慮時間に含める
+  const kifuOpen = document.getElementById('kifuOverlay').classList.contains('on');
+  const paused = !c || !c.enabled || G.over || reviewIndex!==null || G.mode==='tsume' || G.mode==='joseki' || kifuOpen;
+  if(paused){ if(c) c.lastTs=null; return; }
+  if(c.lastTs===null){ c.lastTs=performance.now(); return; }
+  const side=G.turn;
+  if(clockCharge(side)){ renderClocks(); return timeUpLose(side); }
   renderClocks();
 }
 function clockAfterMove(mover){
@@ -1002,8 +1042,8 @@ function clockAfterMove(mover){
 
 // 駒落ち（後手＝CPM＝上手 の駒を落とす）。座標は [row,col]
 const HANDICAPS = {
-  none:[], kyou:[[0,0]], kaku:[[1,7]], hisha:[[1,1]],
-  hikyou:[[1,1],[0,0]], nimai:[[1,1],[1,7]],
+  none:[], kyou:[[0,8]], kaku:[[1,7]], hisha:[[1,1]],   // 香落ち・飛香落ちは上手の左香（1一）を落とす
+  hikyou:[[1,1],[0,8]], nimai:[[1,1],[1,7]],
   yonmai:[[1,1],[1,7],[0,0],[0,8]],
   rokumai:[[1,1],[1,7],[0,0],[0,8],[0,1],[0,7]],
   hachimai:[[1,1],[1,7],[0,0],[0,8],[0,1],[0,7],[0,2],[0,6]],
@@ -1011,6 +1051,7 @@ const HANDICAPS = {
 const HANDICAP_NAME={none:'平手',kyou:'香落ち',kaku:'角落ち',hisha:'飛車落ち',hikyou:'飛香落ち',nimai:'二枚落ち',yonmai:'四枚落ち',rokumai:'六枚落ち',hachimai:'八枚落ち'};
 
 function newGame(){
+  cancelPending();
   G.mode = document.getElementById('modeSel').value;
   G.level = parseInt(document.getElementById('levelSel').value,10);
   if(G.mode==='tsume'){ startTsume(G.tsumeIndex); return; }
@@ -1019,14 +1060,15 @@ function newGame(){
   G.handicap = document.getElementById('handicapSel').value;
   if(G.handicap && G.handicap!=='none'){
     for(const [r,c] of HANDICAPS[G.handicap]) G.board[r][c]=null; // 上手(CPU)の駒を落とす
-    G.human = 0;  // 下手（あなた）＝先手・先に指す
+    G.human = 0;  // 下手（あなた）は下側
+    G.turn = 1;   // 駒落ちは上手（CPU）から指す
     document.getElementById('sideSel').disabled = true;
   } else {
     G.human = parseInt(document.getElementById('sideSel').value,10);
     document.getElementById('sideSel').disabled = false;
   }
   initClock();
-  resultRecorded=false;
+  resultRecorded=false; G.resigned=null;
   G.history = []; G.last = null; G.over = false; G.busy=false;
   G.kifu = []; G.kifuMoves=[]; G.lastKifuSq=null;
   selected=null; legalForSel=[]; adviceMarks=[]; resetReview();
@@ -1036,10 +1078,11 @@ function newGame(){
   updateNames(); renderKifu(); render();
   const hc = (G.handicap && G.handicap!=='none') ? ('【'+HANDICAP_NAME[G.handicap]+'】') : '';
   setStatus(hc + (G.turn===G.human?'あなたの手番です':'CPUの手番です'));
-  if(G.turn!==G.human) setTimeout(cpuTurn, 300);
+  if(G.turn!==G.human){ G.busy=true; later(cpuTurn, 300); }
 }
 
 function startTsume(idx){
+  cancelPending();
   G.mode='tsume';
   G.tsumeIndex=(idx+PROBLEMS.length)%PROBLEMS.length;
   const p=PROBLEMS[G.tsumeIndex]; const s=p.build();
@@ -1106,7 +1149,7 @@ function render(){
     boardEl.appendChild(cell);
   }
   renderHand(standSente, 0, vHands); renderHand(standGote, 1, vHands);
-  updateDeclareBtn();
+  updateDeclareBtn(); updateResignBtn();
 }
 const HAND_ORDER=['R','B','G','S','N','L','P'];
 function renderHand(el, owner, hands){
@@ -1146,6 +1189,11 @@ function renderKifu(){
     line.addEventListener('click',()=>enterReview(i));   // クリックでその局面へ
     kifuEl.appendChild(line);
   });
+  if(G.resigned!==null && G.resigned!==undefined){        // 投了は局面を持たない終局行として表示のみ
+    const line=document.createElement('div'); line.className='kline';
+    line.innerHTML='<span class="no">'+(G.kifu.length+1)+'</span><span>'+(G.resigned===0?'☗':'☖')+'投了</span>';
+    kifuEl.appendChild(line);
+  }
   if(reviewIndex===null) kifuEl.scrollTop = kifuEl.scrollHeight;
 }
 
@@ -1176,13 +1224,16 @@ function exitReview(){
   if(wasReviewing) setStatus(G.over?'対局終了':'あなたの手番です');
 }
 function kifuText(){
-  let s='本将棋 棋譜\n手合：'+(HANDICAP_NAME[G.handicap]||'平手')+'\n';
+  // 手合は対局・指導モードのものだけ書く（詰将棋・定跡では前の対局の駒落ちが残っていて、読み込むと駒落ちで始まってしまう）
+  const hc = (G.mode==='play'||G.mode==='teach') ? (HANDICAP_NAME[G.handicap]||'平手') : '平手';
+  let s='本将棋 棋譜\n手合：'+hc+'\n';
   if(G.kifu.length===0){ s+='（まだ手がありません）\n'; return s; }
   G.kifu.forEach((m,i)=>{
     const mm=G.kifuMoves[i];
     const org = (mm && !mm.drop) ? ('('+(9-mm.fc)+(mm.fr+1)+')') : '';   // 着手元 (筋段)
     s+=(i+1)+'　'+m+org+'\n';
   });
+  if(G.resigned!==null && G.resigned!==undefined) s+=(G.kifu.length+1)+'　'+(G.resigned===0?'☗':'☖')+'投了\n';
   return s;
 }
 function showKifuExport(){
@@ -1204,6 +1255,7 @@ function parseKifuText(text){
     const om=line.match(/[(（]\s*(\d)\s*(\d)\s*[)）]\s*$/);
     if(om){ origin={fr:parseInt(om[2],10)-1, fc:9-parseInt(om[1],10)}; line=line.slice(0,om.index).trim(); }
     if(!/^[☗☖▲△]/.test(line)) continue;               // 指し手行のみ
+    if(/投了/.test(line)) continue;                      // 「☗投了」などの終局行は手ではない
     moves.push({str:line, origin});
   }
   return {handicap, moves};
@@ -1215,6 +1267,7 @@ function loadKifu(text){
   document.getElementById('modeSel').value='play';
   document.getElementById('handicapSel').value=parsed.handicap;
   G.mode='play'; applyModeControls('play'); newGame();   // 手合付きで初期化
+  cancelPending(); G.busy=false;   // newGame が予約したCPUの手番を取り消す（読込後の手番に合わせて下で予約し直す）
   let n=0, failAt=-1;
   for(let i=0;i<parsed.moves.length;i++){
     const target=parsed.moves[i];
@@ -1232,11 +1285,13 @@ function loadKifu(text){
     G.posLog.push({key:positionKey(), side:G.turn, checked:inCheck(G.board,G.turn)});
     n++;
   }
-  G.human=0; resetReview(); updateNames(); renderKifu(); render();
+  G.human=0; document.getElementById('sideSel').value='0';   // 読込後は先手（下）で続きを指す
+  resetReview(); updateNames(); renderKifu(); render();
   if(failAt>0){ setStatus(n+'手まで読み込みました（'+failAt+'手目が解釈できず停止）','warn'); }
   else { setStatus('棋譜を読み込みました（'+n+'手）'); }
   if(!G.over && checkGameEnd()) return true;
-  if(!G.over && G.turn!==G.human){ G.busy=true; setTimeout(cpuTurn, 500); }
+  if(!G.over && checkMaxPly()) return true;
+  if(!G.over && G.turn!==G.human){ G.busy=true; later(cpuTurn, 500); }
   return true;
 }
 function showKifuImport(){
@@ -1296,6 +1351,8 @@ function doHumanMove(mv){
 }
 
 function commitHuman(mv){
+  // 考慮時間を先に精算（指導の悪手チェックにかかる時間はあなたの持ち時間に含めない）
+  if(G.mode!=='tsume' && clockCharge(G.turn)){ renderClocks(); timeUpLose(G.turn); return; }
   // 指導モード：適用前の局面で「もっと良い手」がないか感想を用意
   let blunder=null;
   if(G.mode==='teach' && !G.over && G.turn===G.human){ blunder=detectBlunder(mv); }
@@ -1310,9 +1367,10 @@ function commitHuman(mv){
   if(G.mode==='tsume'){ afterTsumeHuman(); return; }
   if(pushPosAndCheckRepetition()) return;
   if(checkGameEnd()) return;
+  if(checkMaxPly()) return;
   announceCheck();
   if(blunder){ showBlunderNote(blunder); }   // 感想：もっと良い手を表示（CPUの手番中も残る）
-  if(G.turn!==G.human){ G.busy=true; setTimeout(cpuTurn, 250); }
+  if(G.turn!==G.human){ G.busy=true; later(cpuTurn, 250); }
 }
 
 function afterTsumeHuman(){
@@ -1323,14 +1381,18 @@ function afterTsumeHuman(){
   if(!inCheck(G.board,1)){ setStatus('王手ではありません。「やり直し」でリセットできます', 'warn'); }
   else setStatus('受方の応手…');
   if(G.tsumeMoves > Math.ceil(p.moves/2)){ setStatus('手数がかかりすぎています。「やり直し」でリセットできます','warn'); }
-  // 受方（CPU）応手
+  // 受方（CPU）応手（やり直し・待ったで取り消せるよう世代つきで予約）
   G.busy=true;
-  setTimeout(()=>{
+  later(()=>{
     resetReview();
     const state={board:G.board,hands:G.hands,turn:1,last:G.last};
     const lm=legalMoves(state,1);
-    if(lm.length===0){ // 王手なしで手が無い＝実質詰みでないが終了
-      G.busy=false; if(inCheck(G.board,1)) tsumeSuccess(); return;
+    if(lm.length===0){
+      // 受方に指す手が無ければ受方の負け（将棋では手が無い側が負け）。王手でなくても詰将棋としては成功扱いにする。
+      // （以前は王手でない時だけ何もせず、受方の手番のまま操作できなくなっていた）
+      G.busy=false;
+      if(!inCheck(G.board,1)) setStatus('受方に指す手がありません（正解扱い）');
+      tsumeSuccess(); return;
     }
     G.turn=1;
     const mv=chooseCpuMove();
@@ -1352,17 +1414,39 @@ function commitCpu(mv){
   applyMove(st, mv); G.turn=st.turn; G.last=st.last;
   afterMoveFx(cap); clockAfterMove(G.turn^1);
 }
+// ---- 進行の見張り（固まりからの自動復帰） ----
+// CPUの手番・受方の応手は later() の予約で進む。アプリが裏に回った・例外で予約まで届かなかった等で
+// 予約が実行されないと、盤はそのままで誰も指さなくなる。数秒変化が無ければ手番の処理をやり直す。
+let _wdSig=null, _wdSame=0;
+function watchdogTick(){
+  if(G.over || reviewIndex!==null || (G.mode!=='play' && G.mode!=='teach')){ _wdSig=null; _wdSame=0; return; }
+  const sig=[G.turn, G.kifu.length, G.busy?1:0, G.human].join('|');
+  if(sig===_wdSig) _wdSame++; else { _wdSig=sig; _wdSame=0; }
+  if(_wdSame<3) return;                      // 2秒×3＝約6秒変化なし
+  if(G.turn===G.human) return;               // 人間の手番なら待っていて当然
+  _wdSame=0; _wdSig=null;
+  cancelPending();                           // 行方不明の予約を捨てて、やり直す
+  G.busy=true; later(cpuTurn, 200);
+}
+setInterval(watchdogTick, 2000);
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) setTimeout(watchdogTick, 600); });
+
 function cpuTurn(){
-  if(G.over) return;
+  if(G.over || G.turn===G.human){ G.busy=false; return; }   // 念のため：CPUの手番でなければ指さない
   resetReview();
   setStatus('CPU 思考中…');
-  setTimeout(()=>{
+  later(()=>{
+    if(G.over || G.turn===G.human){ G.busy=false; return; }
+    const dw=tryDeclareWin(G.turn);   // 入玉宣言の条件を満たしていればCPUも宣言する（手番の最初に判定）
+    if(dw.ok){ G.busy=false; endGame('あなたの負け（CPUの入玉宣言 '+dw.points+'点）','loss'); render(); return; }
     const mv=chooseCpuMove();
     if(!mv){ endGame('あなたの勝ち！（詰み）','win'); return; }
+    if(clockCharge(G.turn)){ G.busy=false; renderClocks(); timeUpLose(G.turn); return; }   // CPUの考慮時間も持ち時間から引く
     commitCpu(mv);
     G.busy=false; render();
     if(pushPosAndCheckRepetition()) return;
     if(checkGameEnd()) return;
+    if(checkMaxPly()) return;
     announceCheck();
   }, 30);
 }
@@ -1374,6 +1458,13 @@ function checkGameEnd(){
     return true;
   }
   return false;
+}
+// 手数の上限：相入玉で互いに詰まず宣言もできない時などに、対局が終わらなくならないよう引き分けにする
+const MAX_PLY=512;
+function checkMaxPly(){
+  if(G.mode==='tsume' || G.kifu.length<MAX_PLY) return false;
+  endGameDraw('引き分け（持将棋：'+MAX_PLY+'手に達しました）');
+  return true;
 }
 function announceCheck(){
   if(inCheck(G.board, G.turn)){
@@ -1485,8 +1576,9 @@ function setStatus(txt, cls){
 function posKeyOf(st){
   let s='';
   for(let r=0;r<9;r++)for(let c=0;c<9;c++){ const p=st.board[r][c]; s+= p?(p.t+p.o+(p.p?'+':'-')):'..'; }
-  s+='|'+JSON.stringify(st.hands[0])+'|'+JSON.stringify(st.hands[1])+'|'+st.turn;
-  return s;
+  // 持ち駒は決まった順の枚数で表す（JSON のままだと、打ち切って残った {P:0} と {} や、取った順の違いで別局面になっていた）
+  for(let o=0;o<2;o++){ const h=st.hands[o]; s+='|'; for(const t of HAND_KEY_ORDER) s+=(h[t]||0)+','; }
+  return s+'|'+st.turn;
 }
 function positionKey(){ return posKeyOf({board:G.board,hands:G.hands,turn:G.turn}); }
 function logInitialPosition(){ G.posLog=[{key:positionKey(), side:G.turn, checked:inCheck(G.board,G.turn)}]; }
@@ -1496,8 +1588,13 @@ function pushPosAndCheckRepetition(){
   G.posLog.push({key, side:G.turn, checked:inCheck(G.board,G.turn)});
   const same=G.posLog.filter(e=>e.key===key);
   if(same.length>=4){
-    if(same.every(e=>e.checked)){        // 受け方が常に王手されている＝連続王手
-      const checker=G.turn^1;
+    // 連続王手の判定：同一局面の1回目〜4回目の間の全局面を見て、一方の手番のときに毎回王手されていたら、
+    // もう一方が王手をかけ続けた＝反則負け（その局面自体の手番だけ見ると、王手側の手番の局面で4回目になった時に見逃す）
+    const first=G.posLog.findIndex(e=>e.key===key);
+    const span=G.posLog.slice(first);
+    const checkedAlways=[0,1].filter(s=>{ const mine=span.filter(e=>e.side===s); return mine.length>0 && mine.every(e=>e.checked); });
+    if(checkedAlways.length===1){
+      const checker=checkedAlways[0]^1;
       endGame(checker===G.human ? 'あなたの反則負け（連続王手の千日手）' : 'あなたの勝ち（相手の連続王手の千日手）', checker===G.human?'loss':'win');
     } else {
       endGameDraw('千日手（引き分け）');
@@ -1531,6 +1628,28 @@ function declareWin(){
   if(r.ok) endGame('入玉宣言勝ち！（あなた '+r.points+'点）','win');
   else setStatus('入玉宣言できません：'+r.reason,'warn');
 }
+/* ===== 投了 ===== */
+function updateResignBtn(){
+  const b=document.getElementById('resignBtn'); if(!b) return;
+  const show = (G.mode==='play'||G.mode==='teach') && !G.over && reviewIndex===null;
+  b.classList.toggle('hidden', !show);
+}
+function askResign(){
+  if(G.over || (G.mode!=='play'&&G.mode!=='teach')) return;
+  showResult('投了しますか？', [
+    {label:'投了する', main:true, act:resignGame},
+    {label:'続ける', sub:true, act:()=>{}},
+  ]);
+}
+function resignGame(){
+  if(G.over) return;
+  cancelPending(); G.busy=false;          // CPUの手番の予約も取り消す
+  G.resigned=G.human;
+  resetReview(); selected=null; legalForSel=[]; adviceMarks=[];
+  document.getElementById('advicePanel').classList.add('hidden');
+  endGame('あなたの負け（投了）','loss');
+  render(); renderKifu(); renderClocks();
+}
 function updateDeclareBtn(){
   const b=document.getElementById('declareBtn'); if(!b) return;
   const show = (G.mode==='play'||G.mode==='teach') && !G.over && reviewIndex===null &&
@@ -1549,23 +1668,35 @@ document.getElementById('promoNo').onclick=()=>{ document.getElementById('promoO
 
 function undo(){
   if(G.history.length===0) return;
-  let steps = (G.mode!=='tsume' && G.turn===G.human) ? 2 : 1;
+  cancelPending();   // 予約済みのCPUの手番・受方の応手を取り消す（戻した局面でCPUが指さないように）
+  // 自分の手番なら「相手の手＋自分の手」の2手、相手の手番（CPUが考慮中）なら自分の直前の1手を戻す。
+  // 詰将棋も同じ（以前は1手だけ戻して受方の手番で止まり、進めなくなっていた）
+  let steps = (G.turn===G.human) ? 2 : 1;
   steps=Math.min(steps, G.history.length);
   let s=null; for(let i=0;i<steps;i++) s=G.history.pop();
-  restoreState(s);
+  restoreState(s);   // 詰将棋の手数(tsumeMoves)もスナップショットから戻る
   for(let i=0;i<steps && G.posLog.length>1;i++) G.posLog.pop();
+  if(G.resigned!==null){ G.resigned=null; }
   G.over=false; G.busy=false;
+  resultRecorded=false;   // 終局後に待った時は、指し直した結果をあらためて戦績に記録する
   document.getElementById('result').classList.remove('on');
   selected=null; legalForSel=[]; adviceMarks=[]; resetReview();
   document.getElementById('advicePanel').classList.add('hidden');
-  render(); renderKifu();
+  render(); renderKifu(); renderClocks();
+  // 戻した先がCPUの手番なら、CPUに指させる（履歴が1手しか無い時に、誰も指せなくなるのを防ぐ）
+  if(G.mode!=='tsume' && G.turn!==G.human){
+    setStatus('待った：CPUの手番');
+    G.busy=true; later(cpuTurn, 400);
+    return;
+  }
   setStatus(G.mode==='tsume'?'やり直しました':'待った：あなたの手番');
 }
 
 function tsumeHint(){
   const state={board:G.board,hands:G.hands,turn:0,last:G.last};
   const p=PROBLEMS[G.tsumeIndex];
-  const remain = p.moves - G.tsumeMoves;
+  // 残り手数＝全体の手数 −（攻方の着手＋受方の応手）。tsumeMoves は攻方の手だけを数えている
+  const remain = p.moves - G.tsumeMoves*2;
   const mv = solveTsume(state, Math.max(1,remain));
   if(mv){ setStatus('ヒント：初手は '+moveNotation(mv, G.board, 0), 'warn'); }
   else setStatus('この局面から'+Math.max(1,remain)+'手詰は見つかりません','warn');
@@ -1573,8 +1704,8 @@ function tsumeHint(){
 
 /* ===== 指導モード：次の一手 候補3手 ===== */
 function moveScoreLabel(v){
-  if(v >  MATE-100000) return '詰みへ！';
-  if(v < -(MATE-100000)) return '受けなし…';
+  if(v >  MATE_SCORE) return '詰みへ！';
+  if(v < -MATE_SCORE) return '受けなし…';
   if(v>=800) return 'かなり有利';
   if(v>=250) return '有利';
   if(v> -250) return '互角';
@@ -1587,11 +1718,24 @@ function scoreAllMoves(depth){
   const root=quickClone({board:G.board,hands:G.hands,turn:o,last:G.last});
   const moves=legalMoves(root,o);
   if(!moves.length) return [];
-  searchDeadline = performance.now()+9000; timedOut=false; nodeCount=0;
-  const scored=moves.map(mv=>{
-    const s=quickClone(root); applyMove(s,mv);
-    return {mv, val:-negamax(s, depth-1, -Infinity, Infinity, 1)};
-  });
+  // 浅い深さから順に全手を読み、9秒で打ち切ったら、最後に全手を読み切れた深さの評価を使う
+  // （以前は打ち切り後の手が0点＝「互角」扱いになり、悪い手が候補に出たり、良い手を悪手と判定したりした）
+  const deadline = performance.now()+9000;
+  let scored=null;
+  for(let d=1; d<=depth; d++){
+    searchDeadline = d===1 ? Infinity : deadline;   // 1手読み（静止探索のみ）は必ず読み切る
+    timedOut=false; nodeCount=0;
+    const cur=[];
+    for(const mv of moves){
+      const s=quickClone(root); applyMove(s,mv);
+      const val=-negamax(s, d-1, -Infinity, Infinity, 1);
+      if(timedOut) break;
+      cur.push({mv, val});
+    }
+    if(timedOut) break;
+    scored=cur;
+  }
+  timedOut=false;
   scored.sort((a,b)=>b.val-a.val);
   return scored;
 }
@@ -1695,7 +1839,7 @@ function snapshot(){
   return { v:1, mode:G.mode, human:G.human, level:G.level, turn:G.turn, over:G.over,
     board:G.board, hands:G.hands, last:G.last, kifu:G.kifu, lastKifuSq:G.lastKifuSq,
     history:G.history, tsumeIndex:G.tsumeIndex, tsumeMoves:G.tsumeMoves, handicap:G.handicap,
-    kifuMoves:G.kifuMoves, clock:G.clock, clockSetting:G.clockSetting, posLog:G.posLog };
+    kifuMoves:G.kifuMoves, clock:G.clock, clockSetting:G.clockSetting, posLog:G.posLog, resigned:G.resigned };
 }
 function hasSave(){ try{ return !!localStorage.getItem(SAVE_KEY); }catch(e){ return false; } }
 function updateResumeBtn(){ const b=document.getElementById('resumeBtn'); if(b) b.disabled=!hasSave(); }
@@ -1708,6 +1852,7 @@ function suspendGame(){
   }catch(e){ setStatus('中断の保存に失敗しました（ブラウザの制限かもしれません）','warn'); }
 }
 function resumeGame(){
+  cancelPending();
   let raw=null; try{ raw=localStorage.getItem(SAVE_KEY); }catch(e){}
   if(!raw){ setStatus('保存された対局がありません','warn'); return; }
   let s; try{ s=JSON.parse(raw); }catch(e){ setStatus('保存データが読めませんでした','warn'); return; }
@@ -1717,9 +1862,13 @@ function resumeGame(){
   G.tsumeIndex=s.tsumeIndex||0; G.tsumeMoves=s.tsumeMoves||0;
   G.handicap=s.handicap||'none';
   G.kifuMoves=s.kifuMoves||[];
+  G.resigned=(s.resigned===0||s.resigned===1)?s.resigned:null;
+  resultRecorded=G.over;   // 再開した局の結果は、終局していなければ新たに記録できるように
   G.clockSetting=s.clockSetting||'off';
   G.clock=s.clock||{enabled:false}; if(G.clock) G.clock.lastTs=null;
   G.posLog=s.posLog||[{key:'',side:G.turn,checked:false}];
+  // 局面キーは履歴の局面から作り直す（キーの形式を変える前に中断したデータでも千日手を数え直せるように）
+  if(G.posLog.length===G.history.length+1) G.posLog.forEach((e,i)=>{ e.key=posKeyOf(i<G.history.length?G.history[i]:G); });
   document.getElementById('clockSel').value=G.clockSetting;
   document.getElementById('modeSel').value=G.mode;
   document.getElementById('levelSel').value=String(G.level);
@@ -1737,11 +1886,12 @@ function resumeGame(){
   }
   updateNames(); renderKifu(); render(); renderClocks();
   setStatus('対局を再開しました');
-  if(!G.over && G.mode!=='tsume' && G.turn!==G.human){ G.busy=true; setTimeout(cpuTurn, 400); }
+  if(!G.over && G.mode!=='tsume' && G.turn!==G.human){ G.busy=true; later(cpuTurn, 400); }
 }
 
 document.getElementById('newBtn').onclick=newGame;
 document.getElementById('undoBtn').onclick=undo;
+document.getElementById('resignBtn').onclick=askResign;
 document.getElementById('suspendBtn').onclick=suspendGame;
 document.getElementById('resumeBtn').onclick=resumeGame;
 document.getElementById('adviceBtn').onclick=showAdvice;
